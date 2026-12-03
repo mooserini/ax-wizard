@@ -1,0 +1,264 @@
+#!/usr/bin/env zsh
+
+apply_hide() {
+  local interactive=${1:-0}
+  if [[ "$interactive" -eq 1 ]]; then
+    echo "\n\033[1;33m[Step 1/3] Revoking Live Activity authorization for AXVisualSupportAgent...\033[0m"
+    printf "Press [Enter] to run, or Ctrl+C to abort: "
+    read -r
+  fi
+  defaults write com.apple.liveactivitiesd AppAuthorizationRecords -dict-add com.apple.accessibility.AXVisualSupportAgent -int 0
+  echo "✓ Live Activity authorization set to 0."
+
+  if [[ "$interactive" -eq 1 ]]; then
+    echo "\n\033[1;33m[Step 2/3] Hiding secondary white menu bar status item...\033[0m"
+    printf "Press [Enter] to run, or Ctrl+C to abort: "
+    read -r
+  fi
+  defaults -currentHost write com.apple.accessibility.AXVisualSupportAgent "NSStatusItem VisibleCC Item-0" -bool false
+  echo "✓ Status item visibility set to false."
+}
+
+apply_cleanup() {
+  sudo defaults delete /Library/Preferences/FeatureFlags/Domain/TCC AX_TRANSPARENCY_INDICATOR 2>/dev/null
+  echo "✓ Legacy feature flag cleaned up."
+}
+
+apply_restore() {
+  local interactive=${1:-0}
+  if [[ "$interactive" -eq 1 ]]; then
+    echo "\n\033[1;33mRestoring Apple default indicator settings...\033[0m"
+    printf "Press [Enter] to confirm restore, or Ctrl+C to abort: "
+    read -r
+  fi
+  defaults write com.apple.liveactivitiesd AppAuthorizationRecords -dict-add com.apple.accessibility.AXVisualSupportAgent -int 1
+  defaults -currentHost delete com.apple.accessibility.AXVisualSupportAgent "NSStatusItem VisibleCC Item-0" 2>/dev/null
+  echo "✓ Defaults restored."
+}
+
+apply_push() {
+  local gist_id="${1:-$AX_WIZARD_GIST_ID}"
+  local bin_path="$HOME/.local/bin/ax-wizard"
+  local bundle_path="$HOME/Desktop/install-ax-wizard.zsh"
+
+  if [[ -z "$gist_id" ]]; then
+    echo "Error: No Gist ID provided." >&2
+    echo "Pass it via --push <GIST_ID> or set AX_WIZARD_GIST_ID in ~/.zshrc." >&2
+    exit 1
+  fi
+
+  if ! command -v gh >/dev/null 2>&1; then
+    echo "Error: GitHub CLI (gh) is not installed or not in PATH." >&2
+    exit 1
+  fi
+
+  python3 - "$bin_path" "$bundle_path" << 'INNER_PY'
+import sys, os, base64
+
+bin_path, bundle_path = sys.argv[1], sys.argv[2]
+with open(bin_path, "rb") as f:
+    encoded = base64.b64encode(f.read()).decode("ascii")
+
+template = """#!/usr/bin/env zsh
+set -e
+
+echo "\\033[1;34m=== Installing ax-wizard (Portable Bundle) ===\\033[0m"
+
+mkdir -p "$HOME/.local/bin"
+python3 -c 'import sys,base64; sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))' "__PAYLOAD__" >| "$HOME/.local/bin/ax-wizard"
+chmod +x "$HOME/.local/bin/ax-wizard"
+echo "✓ Installed executable to $HOME/.local/bin/ax-wizard"
+
+touch "$HOME/.zshrc"
+if ! grep -q '\\.local/bin' "$HOME/.zshrc"; then
+  printf '\\n# User local binaries\\nexport PATH="$HOME/.local/bin:$PATH"\\n' >> "$HOME/.zshrc"
+  echo "✓ Added ~/.local/bin to PATH in ~/.zshrc"
+else
+  echo "→ ~/.local/bin already present in ~/.zshrc"
+fi
+
+if ! grep -q '_ax_wizard()' "$HOME/.zshrc"; then
+  cat << 'COMP' >> "$HOME/.zshrc"
+
+# Autocompletion for ax-wizard
+_ax_wizard() {
+  _arguments \\
+    '(--restore --status)--hide[Apply Beta 3+ defaults to hide the indicator]' \\
+    '(--status)--cleanup[Remove legacy Beta 2 TCC feature flag (requires sudo)]' \\
+    '(--hide --status --cleanup)--restore[Restore Apple default indicator visibility]' \\
+    '(--hide --restore --cleanup --reboot --push)--status[Display current defaults configuration and exit]' \\
+    '(--status)--reboot[Restart macOS immediately after applying changes (requires sudo)]' \\
+    '(--status)--push[Rebuild portable installer bundle and push to GitHub Gist]::gist_id:' \\
+    '(- *)'{-h,--help}'[Show help message and exit]'
+}
+compdef _ax_wizard ax-wizard
+COMP
+  echo "✓ Added zsh tab-completion to ~/.zshrc"
+else
+  echo "→ Tab-completion already configured in ~/.zshrc"
+fi
+
+echo "\\n\\033[1;32mInstallation complete!\\033[0m"
+echo "Run: source ~/.zshrc && ax-wizard --status"
+"""
+
+with open(bundle_path, "w") as f:
+    f.write(template.replace("__PAYLOAD__", encoded))
+os.chmod(bundle_path, 0o755)
+INNER_PY
+
+  echo "✓ Rebuilt portable bundle at $bundle_path"
+  gh gist edit "$gist_id" "$bundle_path"
+  echo "✓ Pushed updated bundle to Gist ($gist_id)"
+}
+
+check_status() {
+  echo "\033[1;36m--- Current Configuration ---\033[0m"
+  echo "Live Activity Auth (0 = hidden, 1 = shown):"
+  defaults read com.apple.liveactivitiesd AppAuthorizationRecords 2>/dev/null | grep "AXVisualSupportAgent" || echo "  Not explicitly set (default)"
+  echo "Fallback Status Item (0 = hidden, 1 = shown):"
+  defaults -currentHost read com.apple.accessibility.AXVisualSupportAgent "NSStatusItem VisibleCC Item-0" 2>/dev/null || echo "  Not explicitly set (default)"
+}
+
+show_help() {
+  echo "Usage: ax-wizard [OPTIONS]"
+  echo "Manage the macOS System & App Protection Override indicator."
+  echo ""
+  echo "Options:"
+  echo "  --hide            Apply Beta 3+ defaults to hide the indicator (non-interactive)"
+  echo "  --cleanup         Also remove legacy Beta 2 TCC feature flag (requires sudo)"
+  echo "  --restore         Restore Apple default indicator visibility (non-interactive)"
+  echo "  --status          Display current defaults configuration and exit"
+  echo "  --reboot          Restart macOS immediately after applying changes (requires sudo)"
+  echo "  --push [GIST_ID]  Rebuild ~/Desktop/install-ax-wizard.zsh and push via gh gist edit"
+  echo "                    (defaults to \$AX_WIZARD_GIST_ID if GIST_ID is omitted)"
+  echo "  --help            Show this help message"
+  echo ""
+  echo "Run without arguments to launch the interactive wizard."
+}
+
+if [[ $# -gt 0 ]]; then
+  DO_CLEANUP=0
+  DO_REBOOT=0
+  DO_PUSH=0
+  PUSH_GIST_ID=""
+  ACTION=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --hide)    ACTION="hide" ;;
+      --restore) ACTION="restore" ;;
+      --status)  ACTION="status" ;;
+      --cleanup) DO_CLEANUP=1 ;;
+      --reboot)  DO_REBOOT=1 ;;
+      --push)
+        DO_PUSH=1
+        if [[ -n "$2" && "$2" != -* ]]; then
+          PUSH_GIST_ID="$2"
+          shift
+        fi
+        ;;
+      --help|-h) show_help; exit 0 ;;
+      *)
+        echo "Unknown option: $1" >&2
+        show_help
+        exit 1
+        ;;
+    esac
+    shift
+  done
+
+  case "$ACTION" in
+    hide)
+      apply_hide 0
+      [[ "$DO_CLEANUP" -eq 1 ]] && apply_cleanup
+      [[ "$DO_PUSH" -eq 1 ]] && apply_push "$PUSH_GIST_ID"
+      if [[ "$DO_REBOOT" -eq 1 ]]; then
+        echo "Rebooting..."
+        sudo shutdown -r now
+      else
+        echo "Done. Restart your Mac for changes to take effect."
+      fi
+      ;;
+    restore)
+      apply_restore 0
+      [[ "$DO_PUSH" -eq 1 ]] && apply_push "$PUSH_GIST_ID"
+      if [[ "$DO_REBOOT" -eq 1 ]]; then
+        echo "Rebooting..."
+        sudo shutdown -r now
+      else
+        echo "Done. Restart your Mac for changes to take effect."
+      fi
+      ;;
+    status)
+      check_status
+      ;;
+    "")
+      if [[ "$DO_CLEANUP" -eq 1 ]]; then
+        apply_cleanup
+      fi
+      if [[ "$DO_PUSH" -eq 1 ]]; then
+        apply_push "$PUSH_GIST_ID"
+      fi
+      if [[ "$DO_REBOOT" -eq 1 ]]; then
+        if [[ "$DO_CLEANUP" -eq 1 || "$DO_PUSH" -eq 1 ]]; then
+          echo "Rebooting..."
+          sudo shutdown -r now
+        else
+          echo "Error: --reboot must be paired with --hide, --restore, --cleanup, or --push." >&2
+          exit 1
+        fi
+      fi
+      if [[ "$DO_CLEANUP" -eq 0 && "$DO_PUSH" -eq 0 && "$DO_REBOOT" -eq 0 ]]; then
+        show_help
+        exit 1
+      fi
+      ;;
+  esac
+  exit 0
+fi
+
+echo "\n\033[1;34m=== macOS System Override Indicator Wizard ===\033[0m"
+echo "Choose an action:"
+echo "  [1] Hide indicator (Apply Beta 3+ defaults)"
+echo "  [2] Restore indicator (Revert to Apple defaults)"
+echo "  [3] Check current status only"
+echo "  [q] Quit"
+printf "\nSelect an option [1/2/3/q]: "
+read -r choice
+
+case "$choice" in
+  1)
+    apply_hide 1
+    echo "\n\033[1;33m[Step 3/3] Optional: Remove legacy Beta 2 TCC feature flag (requires sudo)?\033[0m"
+    printf "Run cleanup? [y/N]: "
+    read -r cleanup
+    if [[ "$cleanup" =~ ^[Yy]$ ]]; then
+      apply_cleanup
+    else
+      echo "→ Skipped legacy cleanup."
+    fi
+    ;;
+  2)
+    apply_restore 1
+    ;;
+  3)
+    echo ""
+    check_status
+    exit 0
+    ;;
+  *)
+    echo "Exited without changes."
+    exit 0
+    ;;
+esac
+
+echo "\n\033[1;32mDone! Changes require a reboot to take effect.\033[0m"
+printf "Would you like to restart your Mac right now? [y/N]: "
+read -r reboot_choice
+if [[ "$reboot_choice" =~ ^[Yy]$ ]]; then
+  echo "Rebooting..."
+  sudo shutdown -r now
+else
+  echo "Reboot skipped. Restart manually whenever you're ready."
+fi
