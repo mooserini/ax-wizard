@@ -43,6 +43,8 @@ blog post — the whole job, end to end, in one tool:
 | Needs admin / sudo for the main fix | ❌ | ✅ | ❌ |
 | Touches SIP or your app permissions | ❌ | ❌ | ❌ |
 
+<img width="963" height="371" alt="Screenshot 2026-12-03 at 7 02 16 AM" src="https://github.com/user-attachments/assets/8c7266cd-5f19-46c7-8972-9f3eec98b649" />
+
 ## Install
 
 ```zsh
